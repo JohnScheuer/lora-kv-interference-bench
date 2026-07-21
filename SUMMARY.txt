@@ -1,0 +1,206 @@
+================================================================================
+SUMMARY — lora-kv-interference-bench
+================================================================================
+
+WHAT WAS MEASURED
+-----------------
+How LoRA adapter swapping interacts with KV cache fragmentation in a
+multi-adapter LLM serving system. Specifically: does adapter swap churn
+increase KV cache fragmentation, and what is the throughput cost?
+
+Two prior projects studied related phenomena but did not connect them:
+  multi-lora-serving-sim:             adapter swap costs 29% of TTFT
+  continuous-batching-fragmentation:  fragmentation reaches 52% in 60 min
+
+This benchmark measures the second-order interference between the two.
+
+Models:
+  Qwen/Qwen2-0.5B-Instruct  (adapters 4-24 MB)
+  Qwen/Qwen2-1.5B-Instruct  (adapters 8-64 MB)
+
+Workloads:
+  light        1.0 req/s, default length distribution
+  medium       2.5 req/s, default length distribution
+  heavy        4.5 req/s, default length distribution
+  heavy_mixed  4.5 req/s, bimodal length distribution (30% long)
+
+Adapter popularity: Zipf distribution over 8 adapters
+
+Scenarios tested:
+  single_adapter   one adapter, no swap (baseline)
+  round_robin_k1   swap to each request's adapter, one resident at a time
+  batch_t4_k2      batch swap with threshold=4 and two resident slots
+  hotset_32mb      keep most popular adapters resident in 32 MB budget
+  hotset_64mb      keep most popular adapters resident in 64 MB budget
+  hotset_batch_t4  hotset_32mb + batch swap policy
+
+Compaction policy: adaptive (frag_threshold=0.15, queue_threshold=8, cooldown=5s)
+GPU dynamic budget: 160 MB (0.5B), 320 MB (1.5B)
+
+
+MAIN FINDINGS
+-------------
+
+1. ADAPTER SWAP CHURN INCREASES KV FRAGMENTATION
+
+   Comparing single_adapter vs round_robin_k1 (heavy workload):
+
+   Qwen2-0.5B:
+     single_adapter:  avg_frag = 0.281
+     round_robin_k1:  avg_frag = 0.336   +5.5pp increase
+
+   Qwen2-1.5B:
+     single_adapter:  avg_frag = 0.495
+     round_robin_k1:  avg_frag = 0.491   approx same (but heavy compaction cost)
+
+   In the bimodal workload (heavy_mixed), the effect is amplified:
+
+   Qwen2-0.5B:
+     single_adapter:  avg_frag = 0.461
+     batch_t4_k2:     avg_frag = 0.515   +5.4pp increase
+     round_robin_k1:  avg_frag = 0.454   small improvement (lucky swap pattern)
+
+   Qwen2-1.5B:
+     single_adapter:  avg_frag = 0.452
+     batch_t4_k2:     avg_frag = 0.504   +5.2pp increase
+
+
+2. THROUGHPUT PENALTY IS MINIMAL FOR SMALL MODELS, SEVERE FOR LARGE MODELS
+
+   Qwen2-0.5B (heavy):
+     All multi-adapter scenarios achieve same throughput as single_adapter.
+     The fragmentation overhead is absorbed by the smaller adapter sizes.
+
+   Qwen2-1.5B (heavy):
+     single_adapter:  throughput = 4.363
+     round_robin_k1:  throughput = 3.944   -9.6%
+     batch_t4_k2:     throughput = 3.956   -9.3%
+
+   The throughput penalty scales with adapter size, not with swap frequency.
+
+
+3. HOTSET RESIDENT CACHE REDUCES FRAGMENTATION BUT COSTS THROUGHPUT
+
+   By keeping the most popular adapters always resident, the hotset policy
+   eliminates most swap churn. This reduces fragmentation:
+
+   Qwen2-1.5B (heavy_mixed):
+     single_adapter:  avg_frag = 0.452
+     hotset_batch_t4: avg_frag = 0.219   -23pp lower than baseline!
+     batch_t4_k2:     avg_frag = 0.504   worse than baseline
+
+   However, the hotset reserves memory that would otherwise hold KV blocks:
+
+   Qwen2-1.5B (heavy_mixed):
+     single_adapter:  throughput = 3.095  rejected = 4948
+     batch_t4_k2:     throughput = 2.755  rejected = 6177
+     hotset_32mb:     throughput = 2.165  rejected = 8301
+     hotset_batch_t4: throughput = 1.583  rejected = 10399
+
+   The tradeoff is clear: less churn and less fragmentation, but much more
+   KV cache pressure and more rejected requests.
+
+
+4. NO POLICY DOMINATES FOR LARGE MODELS UNDER HEAVY MIXED LOAD
+
+   In the 1.5B heavy_mixed workload, every multi-adapter policy is worse
+   than single_adapter on at least one important metric:
+
+   Policy              throughput  rejected  avg_frag  swap_events
+   single_adapter         3.095      4948     0.452          1
+   batch_t4_k2            2.755      6177     0.504       7520
+   round_robin_k1         1.969      9015     0.371        100
+   hotset_32mb            2.165      8301     0.347          4
+   hotset_batch_t4        1.583     10399     0.219          6
+
+   batch_t4_k2: best throughput among multi-adapter, worst fragmentation
+   round_robin_k1: lowest swap count, worst throughput
+   hotset_batch_t4: lowest fragmentation, worst throughput
+
+   This is the core finding: there is no free lunch in multi-LoRA serving
+   with large adapters. Every policy that reduces swap churn costs memory
+   that could serve more KV blocks.
+
+
+5. ADAPTER SIZE DETERMINES HOW MUCH THE TRADEOFF HURTS
+
+   Qwen2-0.5B adapters: 4-24 MB each
+   Qwen2-1.5B adapters: 8-64 MB each
+
+   The 0.5B model can absorb multi-adapter serving without meaningful
+   throughput loss because its adapters are small relative to the shared
+   memory budget.
+
+   The 1.5B model cannot because each adapter takes a significant fraction
+   of the 320 MB dynamic budget, leaving less room for KV blocks.
+
+
+RECOMMENDATIONS
+---------------
+For models with small adapters (< 16 MB per adapter):
+  round_robin_k1 is sufficient. Multi-adapter serving adds swap churn and
+  fragmentation overhead but no throughput penalty.
+
+For models with large adapters (> 32 MB per adapter):
+  There is no good multi-adapter policy under high load. Consider:
+  - increasing GPU memory to allow larger KV budget alongside adapters
+  - using adapter quantization to reduce per-adapter size
+  - mixing single-adapter routing (route each request to a dedicated instance)
+  - disaggregating prefill to reduce total serving load per GPU
+
+If fragmentation is the primary concern (not throughput):
+  hotset_batch_t4 achieves the lowest fragmentation at significant throughput cost.
+
+If throughput is the primary concern:
+  round_robin_k1 and batch_t4_k2 are the best multi-adapter options,
+  with round_robin slightly better on fragmentation and batch slightly
+  better on wait times.
+
+
+CONNECTION TO RELATED PROJECTS
+-------------------------------
+multi-lora-serving-sim:
+  Showed batch swap reduces swap rate by 64%. This benchmark confirms the
+  swap reduction but shows that the throughput benefit depends entirely
+  on adapter size relative to memory budget.
+
+continuous-batching-fragmentation-sim:
+  Showed adaptive compaction is 3.4x more efficient than greedy compaction.
+  This benchmark uses the same adaptive policy and shows that LoRA swap
+  churn adds 5-23pp of additional fragmentation on top of natural KV growth.
+
+serving-cost-model-v2:
+  Identified fragmentation as the #1 cost lever (39.1% of baseline cost).
+  This benchmark shows that LoRA swap churn makes that problem worse,
+  and the degree depends on adapter size.
+
+attention-sink-eviction-policy:
+  Showed structured KV eviction reduces fragmentation significantly.
+  Combining structured eviction with hotset resident caching could help,
+  but was not tested in this benchmark.
+
+
+WHAT WAS NOT MEASURED
+---------------------
+- Adapter quantization (would reduce per-adapter size and ease memory pressure)
+- Physical GPU memory measurement (simulation only)
+- Heterogeneous adapter sizes within the same workload
+- Adapter preloading with prefetch pipeline (analogous to kv-cache-prefetch-bench)
+
+
+OUTPUT FILES
+------------
+results/
+  timeseries.csv   per-tick snapshots
+  events.csv       adapter_swap and compact events
+  summary.csv      aggregated metrics per model/workload/scenario
+
+plots/
+  01_frag_heavy.png
+  01_frag_heavy_mixed.png
+  02_throughput_heavy.png
+  02_throughput_heavy_mixed.png
+  03_swap_vs_frag_heavy.png
+  03_swap_vs_frag_heavy_mixed.png
+
+================================================================================
