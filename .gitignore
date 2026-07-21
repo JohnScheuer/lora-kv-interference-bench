@@ -26,3 +26,7 @@ Thumbs.db
 # Uncomment to exclude benchmark outputs
 # results/
 # plots/
+
+# Large output files — regenerate with python run.py
+results/timeseries.csv
+results/events.csv
